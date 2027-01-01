@@ -22,6 +22,12 @@ object BridgeState {
     @Volatile var streamStartedAtMs: Long = 0L
     @Volatile var streamBaseSec: Long = 0L
     @Volatile var activeClients: Int = 0
+    val logs = CopyOnWriteArrayList<String>()
+
+    fun log(msg: String) {
+        logs.add(msg)
+        while (logs.size > 30) logs.removeAt(0)
+    }
 
     fun currentPositionSec(): Long {
         val dur = currentVideo?.durationSec ?: 0L
@@ -59,6 +65,9 @@ class BridgeServer(
         if (isRunning) return
         serverSocket = ServerSocket(port)
         isRunning = true
+        BridgeState.log("Sunucu basladi: http://${getLanIp()}:$port")
+        val ff = findBundledFfmpeg()
+        BridgeState.log("FFmpeg: ${ff?.absolutePath ?: "BULUNAMADI"}")
         executor.execute {
             while (isRunning) {
                 try {
@@ -88,6 +97,7 @@ class BridgeServer(
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             try {
+                val remoteIp = sock.inetAddress.hostAddress ?: "?"
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
                 val requestLine = reader.readLine() ?: return
                 val parts = requestLine.split(" ")
@@ -113,6 +123,7 @@ class BridgeServer(
                         handleProxy(token, headers["range"], out)
                     }
                     path == "/live/now.ts" -> {
+                        BridgeState.log("TV istegi ($remoteIp): $method /live/now.ts")
                         if (method == "HEAD") {
                             writeText(out, 200, "video/mp2t", "")
                         } else {
@@ -130,13 +141,13 @@ class BridgeServer(
                         writeText(out, 200, "audio/x-mpegurl", body)
                     }
                     else -> {
-                        val ip = getLanIp()
-                        val body = "Next YT Koprusu Aktif! Uydu URL: http://$ip:$port/live/now.ts"
+                        val logText = BridgeState.logs.joinToString("\n")
+                        val body = "Next YT Koprusu Aktif!\nUydu URL: http://${getLanIp()}:$port/live/now.ts\n\n--- CANLI LOG ---\n$logText\n"
                         writeText(out, 200, "text/plain; charset=utf-8", body)
                     }
                 }
-            } catch (_: Exception) {
-                // İstemci bağlantıyı kesti
+            } catch (e: Exception) {
+                BridgeState.log("Baglanti kapandi: ${e.message}")
             }
         }
     }
@@ -177,15 +188,24 @@ class BridgeServer(
 
     private fun streamNowTs(out: OutputStream) {
         val video = BridgeState.currentVideo ?: run {
+            BridgeState.log("HATA: Video secilmedi")
             writeText(out, 404, "text/plain", "Video secilmedi")
             return
         }
         val ffmpegBin = findBundledFfmpeg() ?: run {
+            BridgeState.log("HATA: FFmpeg bulunamadi!")
             writeText(out, 500, "text/plain", "FFmpeg hazir degil")
             return
         }
 
-        val resolved = YouTubeHelper.resolve(video.url, BridgeState.maxHeight)
+        val resolved = try {
+            YouTubeHelper.resolve(video.url, BridgeState.maxHeight)
+        } catch (e: Exception) {
+            BridgeState.log("HATA resolve: ${e.message}")
+            writeText(out, 500, "text/plain", "Resolve hatasi: ${e.message}")
+            return
+        }
+        BridgeState.log("Cozuldu: ${resolved.height}p split=${resolved.isSplit}")
         val seekSec = BridgeState.startSec.coerceAtLeast(0L)
 
         val vToken = UUID.randomUUID().toString()
@@ -214,7 +234,6 @@ class BridgeServer(
             )
         }
 
-        // Telefonda Hızlı Remux: H.264 kopyala + AAC ses -> neredeyse %0 CPU, ısınma yok
         cmd.addAll(
             listOf(
                 "-c:v", "copy",
@@ -225,16 +244,36 @@ class BridgeServer(
         )
 
         val pb = ProcessBuilder(cmd)
-        val libDir = File(ffmpegBin.parentFile?.parentFile, "lib")
-        if (libDir.exists()) {
-            pb.environment()["LD_LIBRARY_PATH"] = libDir.absolutePath
+        val libDirs = listOfNotNull(
+            ffmpegBin.parentFile?.parentFile?.let { File(it, "lib") },
+            File(context.applicationInfo.nativeLibraryDir)
+        ).filter { it.exists() }.joinToString(":") { it.absolutePath }
+        if (libDirs.isNotEmpty()) {
+            pb.environment()["LD_LIBRARY_PATH"] = libDirs
         }
 
-        val proc = pb.start()
+        val proc = try {
+            pb.start()
+        } catch (e: Exception) {
+            BridgeState.log("FFmpeg baslatilamadi: ${e.message}")
+            writeText(out, 500, "text/plain", "FFmpeg start error: ${e.message}")
+            return
+        }
+
+        // FFmpeg stderr hatalarini logla
+        executor.execute {
+            try {
+                BufferedReader(InputStreamReader(proc.errorStream)).forEachLine { line ->
+                    if (line.isNotBlank()) BridgeState.log("FFmpeg: $line")
+                }
+            } catch (_: Exception) {}
+        }
+
         activeProcs.add(proc)
         BridgeState.activeClients++
         BridgeState.streamBaseSec = seekSec
         BridgeState.streamStartedAtMs = System.currentTimeMillis()
+        var totalBytes = 0L
 
         try {
             val hdr = "HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
@@ -244,6 +283,7 @@ class BridgeServer(
             while (true) {
                 val n = inp.read(buf)
                 if (n <= 0) break
+                totalBytes += n
                 out.write(buf, 0, n)
             }
             out.flush()
@@ -251,15 +291,28 @@ class BridgeServer(
             BridgeState.activeClients = (BridgeState.activeClients - 1).coerceAtLeast(0)
             activeProcs.remove(proc)
             try { proc.destroy() } catch (_: Exception) {}
+            BridgeState.log("Yayin bitti ($totalBytes bayt)")
         }
     }
 
     private fun findBundledFfmpeg(): File? {
-        val candidates = listOf(
-            File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
-            File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        val searchRoots = listOfNotNull(
+            File(context.noBackupFilesDir, "youtubedl-android"),
+            context.noBackupFilesDir,
+            context.filesDir,
+            File(context.applicationInfo.nativeLibraryDir)
         )
-        return candidates.firstOrNull { it.exists() && it.canExecute() }
+        for (root in searchRoots) {
+            if (!root.exists()) continue
+            val match = root.walkTopDown().maxDepth(6).firstOrNull { f ->
+                f.isFile && (f.name == "ffmpeg" || f.name == "libffmpeg.so")
+            }
+            if (match != null) {
+                match.setExecutable(true)
+                return match
+            }
+        }
+        return null
     }
 
     private fun writeText(out: OutputStream, code: Int, mime: String, body: String) {

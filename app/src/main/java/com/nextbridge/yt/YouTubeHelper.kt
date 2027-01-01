@@ -83,7 +83,6 @@ object YouTubeHelper {
         ensureInit()
         val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
 
-        // Öncelik: H.264 (avc1) video + AAC (m4a) ses (Remux ile %0 CPU)
         val bestAvcVideo = info.videoOnlyStreams
             .filter { s ->
                 val codec = (s.codec ?: "").lowercase()
@@ -111,7 +110,6 @@ object YouTubeHelper {
             )
         }
 
-        // Yedek: Tek parça MP4
         val muxed = info.videoStreams
             .filter { parseHeight(it.resolution) in 1..maxHeight }
             .maxByOrNull { parseHeight(it.resolution) }
@@ -130,7 +128,7 @@ object YouTubeHelper {
 
     private fun parseHeight(res: String?): Int {
         if (res == null) return 0
-        val digits = Regex("(\d+)").find(res)?.groupValues?.get(1)
+        val digits = Regex("(\\d+)").find(res)?.groupValues?.get(1)
         return digits?.toIntOrNull() ?: 0
     }
 }

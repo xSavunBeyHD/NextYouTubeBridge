@@ -244,13 +244,17 @@ class BridgeServer(
         )
 
         val pb = ProcessBuilder(cmd)
-        val libDirs = listOfNotNull(
-            ffmpegBin.parentFile?.parentFile?.let { File(it, "lib") },
-            File(context.applicationInfo.nativeLibraryDir)
-        ).filter { it.exists() }.joinToString(":") { it.absolutePath }
-        if (libDirs.isNotEmpty()) {
-            pb.environment()["LD_LIBRARY_PATH"] = libDirs
+        // libavdevice.so ve tüm gömülü FFmpeg .so klasörlerini LD_LIBRARY_PATH'e ekle
+        val libDirs = linkedSetOf<String>()
+        listOf(context.noBackupFilesDir, context.filesDir).forEach { root ->
+            if (root.exists()) {
+                root.walkTopDown().maxDepth(8)
+                    .filter { it.isFile && (it.name.endsWith(".so") || it.name.contains(".so.")) }
+                    .forEach { soFile -> soFile.parentFile?.absolutePath?.let { libDirs.add(it) } }
+            }
         }
+        libDirs.add(context.applicationInfo.nativeLibraryDir)
+        pb.environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
 
         val proc = try {
             pb.start()
@@ -260,7 +264,6 @@ class BridgeServer(
             return
         }
 
-        // FFmpeg stderr hatalarini logla
         executor.execute {
             try {
                 BufferedReader(InputStreamReader(proc.errorStream)).forEachLine { line ->
